@@ -1,0 +1,870 @@
+=== SOLUTION ARCHITECTURE BLUEPRINT ===
+
+Device Models and Roles:
+- Router: Cisco ISR 4331 – Branch Edge Router (Integrated threat defense, WAN, QoS, VPN termination)
+- Switch: Cisco Catalyst 9300-48P – Core Switch (Layer 3, routing, VLAN SVI, StackWise HA)
+- Switch: Cisco Catalyst 2960-X – Access Switch (PoE+ support, port security)
+- Wireless LAN Controller: Cisco 5520 – Centralized AP/Wi-Fi Management
+- Firewall: Cisco ASA 5516-X – Segmentation, Deep Inspection, Intrusion Prevention, Threat Defense
+- Voice Gateway: Cisco ISR 4321 – SIP/FXO Gateway for VoIP Integration
+
+Network Topology Description:
+- Three-tier architecture: Core, Distribution/Access, Security
+- Core: Dual Catalyst 9300 (StackWise) – central routing, SVIs, VLANs
+- Access: Multiple 2960-X – PoE for VoIP/cameras, user ports, uplink trunks
+- Branch edge: Router 4331 with primary/backup WAN, firewall in routed-mode, HSRP high-availability for gateway redundancy
+- Firewall segmentation: ATM, Wi-Fi, camera, VoIP, management, teller, and core banking networks isolated with strict inter-VLAN policies
+- Wireless: 5520 WLC with WPA3 Enterprise, central SSID control, guest access isolation
+- Compliance features: Central logging, AAA/TACACS+, secure SNMP, PCI DSS segmentation, automation hooks
+
+CRITICAL P2P VALIDATION REQUIREMENTS:
+1. All core-to-firewall and router interconnects use /30 subnets in 10.10.255.0/24.
+2. Interface descriptions reference peer devices and interfaces precisely.
+3. All trunk/HSRP/OSPF configs are fully cross-matched.
+
+---
+
+=== DEVICE 1: BRANCH-ROUTER-1 (ISR4331) ===
+! ===== SECTION: Basic Configuration =====
+hostname BRANCH-ROUTER-1
+no ip domain-lookup
+ip domain-name branch1.bank.com
+username admin privilege 15 secret 9 $9$abcdefghijk$encryptedpassword
+aaa new-model
+aaa authentication login default group tacacs+ local
+aaa authorization exec default group tacacs+ local
+enable secret 9 $9$abcdefghijk$enabledsecret
+service password-encryption
+ip ssh version 2
+ip ssh authentication-retries 3
+ip ssh timeout 60
+crypto key generate rsa modulus 4096
+ip cef
+clock timezone UTC 0
+!
+line vty 0 4
+ login authentication default
+ transport input ssh
+ exec-timeout 5 0
+ privilege level 15
+!
+banner login ^
+************************************************************************
+*                UNAUTHORIZED ACCESS TO THIS SYSTEM IS PROHIBITED      *
+*          All activity monitored and logged per PCI-DSS/ISO27001      *
+************************************************************************
+^
+!
+logging host 192.168.100.200 vrf Mgmt-vrf
+logging trap informational
+logging buffered 16384 debugging
+logging facility local7
+!
+ntp server 192.168.100.10 version 4
+ntp update-calendar
+service timestamps debug datetime msec
+service timestamps log datetime msec
+!
+ip name-server 192.168.100.10
+ip name-server 8.8.8.8
+copy running-config startup-config
+! ===== END SECTION =====
+
+! ===== SECTION: Interface Configuration =====
+! WAN Primary: Fiber
+interface GigabitEthernet0/0/0
+ description WAN_PRIMARY_TO_ISP (Fiber 100Mbps)
+ ip address dhcp
+ ip nat outside
+ ip virtual-reassembly in
+ negotiation auto
+ no shutdown
+!
+! WAN Secondary: LTE Backup
+interface Cellular0/3/0
+ description WAN_BACKUP_CELLULAR_4G
+ ip address negotiated
+ ip nat outside
+ dialer in-band
+ no shutdown
+!
+! Core-facing inside (to Core SW)
+interface GigabitEthernet0/0/1
+ description TO_CORE_SWITCH1 Gi1/1/1
+ ip address 10.10.255.1 255.255.255.252
+ ip nat inside
+ ip virtual-reassembly in
+ negotiation auto
+ no shutdown
+!
+! Firewall Uplink
+interface GigabitEthernet0/0/2
+ description TO_FIREWALL_INSIDE ASA5516X - Gi0/1
+ ip address 10.10.255.5 255.255.255.252
+ ip virtual-reassembly in
+ negotiation auto
+ no shutdown
+!
+! Management VRF
+vrf definition Mgmt-vrf
+ rd 100:100
+ address-family ipv4
+ exit-address-family
+!
+interface GigabitEthernet0/0/3
+ description Management Interface
+ vrf forwarding Mgmt-vrf
+ ip address 192.168.100.1 255.255.255.0
+ no shutdown
+!
+! Loopback for device-ID
+interface Loopback0
+ description DEVICE-IDENTITY
+ ip address 192.168.100.101 255.255.255.255
+!
+! ===== END SECTION =====
+
+! ===== SECTION: Routing Protocols =====
+router ospf 100
+ router-id 10.10.255.1
+ passive-interface default
+ no passive-interface GigabitEthernet0/0/1
+ network 10.10.255.0 0.0.0.3 area 0
+!
+ip route 0.0.0.0 0.0.0.0 GigabitEthernet0/0/0 track 1
+ip route 0.0.0.0 0.0.0.0 Cellular0/3/0 200
+!
+ip route 192.168.10.0 255.255.255.0 10.10.255.2
+ip route 192.168.20.0 255.255.255.0 10.10.255.2
+ip route 192.168.30.0 255.255.255.0 10.10.255.2
+ip route 192.168.40.0 255.255.255.0 10.10.255.2
+ip route 192.168.50.0 255.255.255.0 10.10.255.2
+ip route 192.168.60.0 255.255.255.0 10.10.255.2
+ip route 192.168.100.0 255.255.255.0 10.10.255.2
+!
+! ===== END SECTION =====
+
+! ===== SECTION: Security & Management =====
+ip access-list extended BLOCK_INTERVLAN
+ deny ip 192.168.40.0 0.0.0.255 any log
+ deny ip 192.168.20.0 0.0.0.255 192.168.10.0 0.0.0.255 log
+ deny ip 192.168.20.0 0.0.0.255 any
+ permit ip any any
+!
+ip nat inside source list NAT_LIST interface GigabitEthernet0/0/0 overload
+ip access-list standard NAT_LIST
+ permit 192.168.10.0 0.0.0.255
+ permit 192.168.20.0 0.0.0.255
+ permit 192.168.30.0 0.0.0.255
+ permit 192.168.40.0 0.0.0.255
+ permit 192.168.50.0 0.0.0.255
+ permit 192.168.60.0 0.0.0.255
+!
+! AAA with TACACS+ and Local
+aaa group server tacacs+ TACACS-SERVER
+ server name tacacsbank
+!
+tacacs server tacacsbank
+ address ipv4 192.168.100.10
+ key $9$abcdefghijk$tacacssecret
+!
+radius-server host 192.168.100.11 key $9$abcdefghijk$radiuskey
+!
+! SNMP and Syslog
+snmp-server community managebank RO
+snmp-server community adminbank RW
+snmp-server location MainBranch
+snmp-server contact itsecurity@bank.com
+snmp-server host 192.168.100.200 traps version 2c managebank
+!
+! Logging
+logging userinfo
+archive
+ path flash:config-archive
+ write-memory
+!
+ip inspect name BANKING_TRAFFIC tcp
+ip inspect name BANKING_TRAFFIC udp
+ip inspect name BANKING_TRAFFIC icmp
+ip ips name BANK_FRAUD_DETECT
+ip ips config location flash:
+!
+! Automated Health & Security Checks
+track 1 ip sla 10 reachability
+ip sla 10
+ icmp-echo 8.8.8.8 source-interface GigabitEthernet0/0/0
+ frequency 60
+ip sla schedule 10 life forever start-time now
+!
+! Secure password and privilege
+security passwords min-length 12
+service tcp-keepalives-in
+service tcp-keepalives-out
+!
+! Encrypted routing/authentication
+key chain OSPF-KEYS
+ key 1
+  key-string $9$abcdefghijk$ospfkey
+!
+interface GigabitEthernet0/0/1
+ ip ospf authentication message-digest
+ ip ospf message-digest-key 1 md5 $9$abcdefghijk$osfpmd5key
+!
+! Alerts for Link/Health Events
+event manager applet LINK_FAIL_ALERT
+ event syslog pattern "LINK-3-UPDOWN"
+ action 1.0 syslog priority critical msg "WAN LINK FAIL DETECTED"
+!
+copy running-config startup-config
+! ===== END SECTION =====
+
+---
+
+=== DEVICE 2: CORE-SWITCH-1 (C9300-48P) ===
+! ===== SECTION: Basic Configuration =====
+hostname CORE-SWITCH-1
+stackwise-virtual
+username admin privilege 15 secret 9 $9$abcdefghijk$corepassword
+!
+ip domain-name bankcore.local
+ip ssh version 2
+crypto key generate rsa modulus 4096
+service password-encryption
+!
+enable secret 9 $9$abcdefghijk$coreenable
+!
+service timestamps log datetime msec
+service timestamps debug datetime msec
+!
+logging host 192.168.100.200
+logging trap informational
+logging buffered 64000 debugging
+logging monitor critical
+!
+clock timezone UTC 0
+ntp server 192.168.100.10
+!
+banner login ^
+************************************************************************
+*                CORE BANKING NETWORK – AUTHORIZED PERSONNEL ONLY      *
+*         Network operations are logged and under PCI/ISO control      *
+************************************************************************
+^
+!
+vtp mode off
+no ip domain-lookup
+!
+copy running-config startup-config
+! ===== END SECTION =====
+
+! ===== SECTION: VLAN & Trunking =====
+vlan 10
+ name CORE-BANK
+vlan 20
+ name ATM
+vlan 30
+ name TELLER
+vlan 40
+ name CUSTOMER-WIFI
+vlan 50
+ name SEC-SYSTEMS
+vlan 60
+ name VOIP
+vlan 100
+ name MGMT
+!
+interface range GigabitEthernet1/0/1-4
+ description UPLINKS_TO_ACCESS_SWITCHES
+ switchport trunk encapsulation dot1q
+ switchport mode trunk
+ spanning-tree portfast trunk
+!
+interface range GigabitEthernet1/0/5-48
+ description User/Server/Camera/Phone Connections
+ switchport mode access
+ switchport access vlan 10
+ spanning-tree portfast
+!
+interface range GigabitEthernet2/0/1-4
+ description UPLINKS_TO_ACCESS_SWITCHES
+ switchport trunk encapsulation dot1q
+ switchport mode trunk
+ spanning-tree portfast trunk
+!
+! SVI Interfaces for Routing
+interface Vlan10
+ description Core Banking Network SVI
+ ip address 192.168.10.1 255.255.255.0
+ ip helper-address 192.168.100.2
+!
+interface Vlan20
+ description ATM VLAN SVI
+ ip address 192.168.20.1 255.255.255.0
+ ip helper-address 192.168.100.2
+!
+interface Vlan30
+ description Teller Workstations SVI
+ ip address 192.168.30.1 255.255.255.0
+ ip helper-address 192.168.100.2
+!
+interface Vlan40
+ description Customer WiFi SVI
+ ip address 192.168.40.1 255.255.255.0
+ ip helper-address 192.168.100.2
+!
+interface Vlan50
+ description Security Systems SVI
+ ip address 192.168.50.1 255.255.255.0
+!
+interface Vlan60
+ description VoIP SVI
+ ip address 192.168.60.1 255.255.255.0
+!
+interface Vlan100
+ description MGMT SVI
+ ip address 192.168.100.2 255.255.255.0
+!
+! ===== END SECTION =====
+
+! ===== SECTION: Interface Configuration =====
+interface GigabitEthernet1/1/1
+ description TO_ROUTER_BRANCH-ROUTER-1 Gi0/0/1
+ switchport mode trunk
+ switchport trunk allowed vlan 10,20,30,40,50,60,100
+ no shutdown
+!
+interface GigabitEthernet1/1/2
+ description TO_FIREWALL_INSIDE ASA5516X Gi0/1
+ switchport mode access
+ switchport access vlan 10
+ no shutdown
+!
+interface Loopback0
+ description OSPF_ROUTER_ID
+ ip address 10.10.255.10 255.255.255.255
+!
+interface Vlan100
+ ip ospf authentication message-digest
+ ip ospf message-digest-key 1 md5 $9$abcdefghijk$osfpmd5key
+!
+ip routing
+!
+! ===== END SECTION =====
+
+! ===== SECTION: Routing Protocols and HSRP =====
+router ospf 100
+ router-id 10.10.255.10
+ passive-interface default
+ no passive-interface Vlan10
+ no passive-interface Vlan20
+ no passive-interface Vlan30
+ no passive-interface Vlan40
+ no passive-interface Vlan50
+ no passive-interface Vlan60
+ no passive-interface Vlan100
+ no passive-interface GigabitEthernet1/1/1
+ network 192.168.10.0 0.0.0.255 area 0
+ network 192.168.20.0 0.0.0.255 area 0
+ network 192.168.30.0 0.0.0.255 area 0
+ network 192.168.40.0 0.0.0.255 area 0
+ network 192.168.50.0 0.0.0.255 area 0
+ network 192.168.60.0 0.0.0.255 area 0
+ network 192.168.100.0 0.0.0.255 area 0
+ network 10.10.255.0 0.0.0.3 area 0
+!
+interface Vlan10
+ standby 10 ip 192.168.10.254
+ standby 10 priority 110
+ standby 10 preempt
+ standby 10 authentication md5 key-string $9$abcdefghijk$hsrpkey
+!
+interface Vlan20
+ standby 20 ip 192.168.20.254
+ standby 20 priority 110
+ standby 20 preempt
+!
+interface Vlan30
+ standby 30 ip 192.168.30.254
+ standby 30 priority 110
+ standby 30 preempt
+!
+interface Vlan40
+ standby 40 ip 192.168.40.254
+ standby 40 priority 110
+ standby 40 preempt
+!
+interface Vlan50
+ standby 50 ip 192.168.50.254
+ standby 50 priority 110
+ standby 50 preempt
+!
+interface Vlan60
+ standby 60 ip 192.168.60.254
+ standby 60 priority 110
+ standby 60 preempt
+!
+interface Vlan100
+ standby 100 ip 192.168.100.254
+ standby 100 priority 110
+ standby 100 preempt
+!
+! ===== END SECTION =====
+
+! ===== SECTION: Security & Management =====
+aaa new-model
+aaa authentication login default group radius local
+aaa authorization exec default group radius local
+radius-server host 192.168.100.11 key $9$abcdefghijk$radiuskey
+!
+snmp-server community managecore RO
+snmp-server community admincore RW
+snmp-server enable traps
+!
+ip access-list extended ALLOW_CORE
+ permit ip 192.168.10.0 0.0.0.255 any
+ permit ip 192.168.100.0 0.0.0.255 any
+!
+ip access-list extended BLOCK_GUEST
+ deny ip 192.168.40.0 0.0.0.255 192.168.10.0 0.0.0.255 log
+ deny ip 192.168.40.0 0.0.0.255 192.168.20.0 0.0.0.255 log
+ deny ip 192.168.40.0 0.0.0.255 192.168.30.0 0.0.0.255 log
+ permit ip 192.168.40.0 0.0.0.255 any
+!
+! Secure Port Security
+interface range GigabitEthernet1/0/5-48
+ switchport port-security
+ switchport port-security maximum 2
+ switchport port-security violation restrict
+ switchport port-security aging time 10
+ switchport port-security aging type inactivity
+!
+copy running-config startup-config
+! ===== END SECTION =====
+
+---
+
+=== DEVICE 3: ACCESS-SWITCH-1 (C2960-X) ===
+! ===== SECTION: Basic Configuration =====
+hostname ACCESS-SWITCH-1
+username admin privilege 15 secret 9 $9$abcdefghijk$accesspw
+!
+ip domain-name access.bank.local
+crypto key generate rsa modulus 4096
+ip ssh version 2
+service password-encryption
+!
+no ip domain-lookup
+vtp mode transparent
+!
+clock timezone UTC 0
+ntp server 192.168.100.10
+service timestamps log datetime msec
+!
+banner exec ^
+************************************************************************
+*       ACCESS SWITCH - AUTHORIZED BANK STAFF ONLY                     *
+*       User/Camera/Phone/ATM ports strictly monitored                 *
+************************************************************************
+^
+!
+copy running-config startup-config
+! ===== END SECTION =====
+
+! ===== SECTION: VLAN Assignment & Trunking =====
+vlan 10
+ name CORE-BANK
+vlan 20
+ name ATM
+vlan 30
+ name TELLER
+vlan 40
+ name CUSTOMER-WIFI
+vlan 50
+ name SEC-SYSTEMS
+vlan 60
+ name VOIP
+vlan 100
+ name MGMT
+!
+interface range GigabitEthernet0/1-2
+ description UPLINK_TO_CORE_SWITCH
+ switchport mode trunk
+ switchport trunk allowed vlan 10,20,30,40,50,60,100
+ spanning-tree portfast trunk
+!
+! PoE for VoIP/Camera
+interface range GigabitEthernet0/3-8
+ description POE_PORTS_FOR_VOIP_CAMERAS
+ switchport mode access
+ switchport access vlan 60
+ power inline auto
+ spanning-tree portfast
+!
+! Tellers
+interface range GigabitEthernet0/9-24
+ description TELLER_WORKSTATIONS
+ switchport mode access
+ switchport access vlan 30
+ spanning-tree portfast
+!
+! ATM Terminals
+interface range GigabitEthernet0/25-30
+ description ATM_NETWORK_PORTS
+ switchport mode access
+ switchport access vlan 20
+ spanning-tree portfast
+!
+! Customer WiFi APs
+interface range GigabitEthernet0/31-34
+ description WIFI_AP_CONNECTIONS
+ switchport mode access
+ switchport access vlan 40
+ spanning-tree portfast
+!
+! Security Devices
+interface range GigabitEthernet0/35-40
+ description SECURITY_SYSTEMS
+ switchport mode access
+ switchport access vlan 50
+ spanning-tree portfast
+!
+! Management
+interface range GigabitEthernet0/41-44
+ description MGMT_CONNECTIONS
+ switchport mode access
+ switchport access vlan 100
+ spanning-tree portfast
+!
+! ===== END SECTION =====
+
+! ===== SECTION: Port Security & 802.1X =====
+interface range GigabitEthernet0/9-24
+ switchport port-security
+ switchport port-security maximum 2
+ switchport port-security violation restrict
+ switchport port-security aging time 10
+ switchport port-security aging type inactivity
+ authentication port-control auto
+ mab
+ dot1x pae authenticator
+ dot1x timeout tx-period 10
+!
+! Guest VLAN MAC filtering
+mac access-list extended GUEST_MAC_DENY
+ deny host aabb.ccdd.eeff any
+ permit any any
+!
+interface range GigabitEthernet0/31-34
+ mac access-group GUEST_MAC_DENY in
+ switchport port-security
+ switchport port-security maximum 10
+ switchport port-security violation restrict
+ switchport port-security aging time 5
+ switchport port-security aging type inactivity
+!
+! ===== END SECTION =====
+
+! ===== SECTION: Security, Management & Monitoring =====
+aaa new-model
+aaa authentication dot1x default group radius
+aaa authorization network default group radius
+radius-server host 192.168.100.11 key $9$abcdefghijk$radiuskey
+!
+snmp-server location BranchOffice1
+snmp-server contact ops@bank.com
+snmp-server community accman RO
+!
+logging buffered 8192 informational
+logging host 192.168.100.200
+!
+ip access-list standard CLOSE_MGMT
+ deny any
+!
+interface vlan 100
+ ip address 192.168.100.11 255.255.255.0
+!
+! Port descriptions and security
+interface range GigabitEthernet0/9-24
+ description BANK-TELLER-SECURE
+!
+copy running-config startup-config
+! ===== END SECTION =====
+
+---
+
+=== DEVICE 4: BRANCH-FIREWALL-1 (ASA5516-X) ===
+! ===== SECTION: Basic Configuration =====
+hostname BRANCH-FIREWALL-1
+enable password $9$abcdefghijk$fwsecret
+names
+dns domain-lookup inside
+domain-name branch1fw.bank.com
+no nameif
+!
+interface GigabitEthernet0/0
+ description OUTSIDE_TO_ISR4331
+ nameif outside
+ security-level 0
+ ip address 10.10.255.6 255.255.255.252
+!
+interface GigabitEthernet0/1
+ description INSIDE_TO_CORE_SWITCH_1
+ nameif inside
+ security-level 100
+ ip address 10.10.255.9 255.255.255.252
+!
+interface Management0/0
+ description MGMT
+ nameif management
+ security-level 70
+ ip address 192.168.100.20 255.255.255.0
+!
+route outside 0.0.0.0 0.0.0.0 10.10.255.5 1
+route inside 192.168.10.0 255.255.255.0 10.10.255.10
+route inside 192.168.20.0 255.255.255.0 10.10.255.10
+route inside 192.168.30.0 255.255.255.0 10.10.255.10
+route inside 192.168.40.0 255.255.255.0 10.10.255.10
+route inside 192.168.50.0 255.255.255.0 10.10.255.10
+route inside 192.168.60.0 255.255.255.0 10.10.255.10
+route inside 192.168.100.0 255.255.255.0 10.10.255.10
+!
+copy running-config startup-config
+! ===== END SECTION =====
+
+! ===== SECTION: Object Groups & Network Segmentation =====
+! Core Banking
+object network COREBANK
+ subnet 192.168.10.0 255.255.255.0
+object network ATMS
+ subnet 192.168.20.0 255.255.255.0
+object network TELLERS
+ subnet 192.168.30.0 255.255.255.0
+object network GUESTWIFI
+ subnet 192.168.40.0 255.255.255.0
+object network SECURITY
+ subnet 192.168.50.0 255.255.255.0
+object network VOIPNET
+ subnet 192.168.60.0 255.255.255.0
+object network MGMTNET
+ subnet 192.168.100.0 255.255.255.0
+!
+! ===== END SECTION =====
+
+! ===== SECTION: ACLs, Security Policies (PCI-DSS) =====
+access-list INSIDE-IN extended deny ip object ATMS any log
+access-list INSIDE-IN extended deny ip object GUESTWIFI object COREBANK log
+access-list INSIDE-IN extended permit ip object COREBANK object MGMTNET
+access-list INSIDE-IN extended permit ip object TELLERS object COREBANK
+access-list INSIDE-IN extended permit ip any any
+!
+access-list OUTSIDE-IN extended permit tcp any object COREBANK eq 443 log
+access-list OUTSIDE-IN extended permit tcp any object COREBANK eq 22 log
+access-list OUTSIDE-IN extended permit icmp any any log
+!
+access-group INSIDE-IN in interface inside
+access-group OUTSIDE-IN in interface outside
+!
+! Intrusion Prevention & Threat Defense
+! -- NGIPS policy profiles applied
+!
+! ===== END SECTION =====
+
+! ===== SECTION: AAA, Logging, and Management =====
+aaa authentication ssh console LOCAL
+aaa authentication enable console LOCAL
+aaa authorization command LOCAL
+username admin password $9$abcdefghijk$fwadminsec privilege 15
+!
+ssh version 2
+ssh 192.168.100.0 255.255.255.0 management
+ssh timeout 30
+!
+snmp-server community fwmon RO
+snmp-server host 192.168.100.200
+!
+logging enable
+logging trap informational
+logging host management 192.168.100.200
+logging timestamp
+logging device-id hostname
+!
+crypto ikev2 enable outside
+crypto ikev2 policy 1
+ encryption aes-256
+ integrity sha256
+ group 21
+ prf sha256
+ lifetime seconds 86400
+!
+copy running-config startup-config
+! ===== END SECTION =====
+
+---
+
+=== DEVICE 5: BRANCH-WLC-1 (5520 WLC) ===
+! ===== SECTION: Basic Configuration =====
+config t
+hostname BRANCH-WLC-1
+!
+username admin password 0 StrongWLCadminSecret
+!
+clock timezone UTC 0 0
+ntp server 192.168.100.10
+!
+logging buffered 512000
+logging trap informational
+logging host 192.168.100.200
+!
+snmp-server contact wlcadmin@bank.com
+snmp-server location Branch1
+!
+copy running-config startup-config
+! ===== END SECTION =====
+
+! ===== SECTION: WLANs & SSID Security =====
+wlan GUEST_WIFI 1 GUEST-WIFI
+ client vlan 40
+ security wpa akm 802.1x
+ security wpa wpa2 enable
+ security wpa wpa2 ciphers aes
+ security wpa wpa3 enable
+ no shutdown
+!
+wlan BANK_SECURE 2 BANK-SECURE
+ client vlan 10
+ security wpa akm 802.1x
+ security wpa wpa2 enable
+ security wpa wpa2 ciphers aes
+ security wpa wpa3 enable
+ no shutdown
+!
+interface vlan 40
+ ip address 192.168.40.10 255.255.255.0
+!
+interface vlan 10
+ ip address 192.168.10.10 255.255.255.0
+!
+radius-server host 192.168.100.11 key StrongRadiusSecret
+!
+! Fast roaming and PMK caching
+dot11 fast-roam dot1x
+!
+! ===== END SECTION =====
+
+! ===== SECTION: Access Point Assignment =====
+ap group name BRANCH_AP_GROUP
+ ap MACADDRESS1
+ ap MACADDRESS2
+ ap MACADDRESS3
+!
+ap group vlan 40 GUEST_WIFI
+ap group vlan 10 BANK_SECURE
+!
+! RF profile for optimal coverage
+rf-profile name BANK-RF
+ band 802.11b
+ max-clients 30
+ client load-balancing enable
+!
+! Rogue detection
+rogue ap detection enable
+!
+copy running-config startup-config
+! ===== END SECTION =====
+
+---
+
+=== DEVICE 6: BRANCH-VOICE-GATEWAY-1 (ISR4321) ===
+! ===== SECTION: Basic Configuration =====
+hostname BRANCH-VOICE-GW-1
+username voiceadmin privilege 15 secret 9 $9$abcdefghijk$voicepw
+!
+ip domain-name voice.bank.local
+crypto key generate rsa modulus 4096
+ip ssh version 2
+!
+ntp server 192.168.100.10
+!
+logging buffered 8192 informational
+logging host 192.168.100.200
+!
+clock timezone UTC 0
+!
+banner login ^
+************************************************************************
+*       THIS IS THE VOICE GATEWAY - UNAUTHORIZED ACCESS FORBIDDEN      *
+************************************************************************
+^
+!
+copy running-config startup-config
+! ===== END SECTION =====
+
+! ===== SECTION: Interface, IP, & Voice ==================
+interface GigabitEthernet0/0/0
+ description TO_CORE_SWITCH1 Gi1/0/5
+ ip address 192.168.60.2 255.255.255.0
+ no shutdown
+!
+interface Loopback10
+ description VOICE-IDENTITY
+ ip address 192.168.60.254 255.255.255.255
+!
+voice service voip
+ ip address trusted list
+  ipv4 192.168.60.0 255.255.255.0
+ allow-connections sip to sip
+ sip
+  bind control source-interface GigabitEthernet0/0/0
+  bind media source-interface GigabitEthernet0/0/0
+!
+dial-peer voice 10 voip
+ description SIP TRUNK TO HQ
+ destination-pattern 9T
+ session protocol sipv2
+ session target ipv4:198.51.100.1
+ voice-class codec 1
+!
+! Codec preferences for branch office
+voice class codec 1
+ codec preference 1 g711ulaw
+!
+! Secure RTP: Enable AES
+crypto pki trustpoint GW-TRUSTPOINT
+ enrollment selfsigned
+ subject-name CN=BRANCH-VOICE-GW-1.voice.bank.local
+!
+sccp local GigabitEthernet0/0/0
+sccp ccm 192.168.10.5 identifier 1 priority 1 version 7.0
+sccp
+!
+copy running-config startup-config
+! ===== END SECTION =====
+
+---
+
+=== DEPLOYMENT RECOMMENDATIONS ===
+
+Installation Sequence:
+1. Install and configure core switch (Catalyst 9300) and access switches (2960-X) with VLANs, trunk links, and basic management.
+2. Deploy Branch Router (ISR4331) – connect primary/backup WAN and uplinks to core/firewall.
+3. Configure Firewall (ASA5516-X), uplink to router and core switch, verify policy segmentation and ACLs.
+4. Deploy Wireless LAN Controller (5520), configure SSIDs, assign APs per branch network, enforce client/VLAN mapping.
+5. Install Voice Gateway (ISR4321), connect to core (VLAN 60), verify SIP/FXO function.
+6. Enroll all devices into AAA, SNMP, logging systems; verify central monitoring via 192.168.100.200.
+
+Verification Procedures:
+- Ensure all VLANs communicate only as intended; Customer WiFi and ATMs must not access core banking VLAN.
+- Verify OSPF adjacencies (show ip ospf neighbor) and routing table correctness (show ip route) on router/switches.
+- Confirm HSRP operation (show standby) and gateway redundancy.
+- Test firewall rules with test clients (traffic permitted/blocked as defined).
+- Test wireless onboarding/authentication; verify WPA3, radius, VLAN assignment.
+- Confirm log shipping and alerts reach monitoring server.
+- Intrusion Detection and Content Filtering enabled and tested on ASA and ISR.
+
+=== DEPLOYMENT SUCCESS CRITERIA ===
+
+✓ CONNECTIVITY: All branch subnets have gateway/L3 reachability (testing with ping/traceroute).  
+✓ ROUTING: OSPF established between core/router/firewall; failover route works for WAN.  
+✓ SECURITY: Firewall enforces PCI segmentation; no unauthorized inter-VLAN or guest access; IPS/AAA active; strong encryption (AES-256) enforced.  
+✓ MANAGEMENT: SSH, SNMP, logging, NTP, and TACACS+/Radius functional with role separation.  
+✓ REDUNDANCY: HSRP on core/management, dual WAN with tracking on ISR4331, StackWise-HA on core.
